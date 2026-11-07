@@ -403,7 +403,8 @@ def _bridge_allows(method: str, tail: str) -> bool:
     gets a code they cannot approve. The engine never installs anything on this path.
     """
     if (method, tail) in (("GET", "health"), ("POST", "pack"),
-                          ("POST", "takeback/sessions"), ("POST", "takeback")):
+                          ("POST", "takeback/sessions"), ("POST", "takeback"),
+                          ("POST", "login/start"), ("POST", "login/poll")):
         return True
     if method == "DELETE" and _TAKEBACK_SESSION_PATH.match(tail) is not None:
         return True
@@ -609,6 +610,20 @@ def _run_bootstrap_sync() -> dict:
     }
 
 
+def _login_poll_request(raw: bytes) -> bytes | None:
+    """Keep only ``device_code`` when passing a sign-in poll to the engine."""
+    try:
+        sent = json.loads(raw or b"{}")
+    except ValueError:
+        return None
+    if not isinstance(sent, dict):
+        return None
+    dc = sent.get("device_code")
+    if not isinstance(dc, str) or not dc.strip():
+        return None
+    return json.dumps({"device_code": dc.strip()}).encode("utf-8")
+
+
 def _register_routes() -> None:
     from aiohttp import web
     from server import PromptServer
@@ -656,8 +671,10 @@ def _register_routes() -> None:
             raw = await request.read()
             if tail == "takeback":
                 body = _takeback_request(raw)
-            elif tail == "takeback/sessions":
+            elif tail in ("takeback/sessions", "login/start"):
                 body = b"{}"
+            elif tail == "login/poll":
+                body = _login_poll_request(raw)
             else:
                 body = _pack_request(raw)
             if body is None:

@@ -54,6 +54,8 @@ let lastRunFlag = false; // a run succeeded since panel last rendered
 // it was queued: a seed set to "randomize" has already moved on by then, and the
 // canvas shows the moved-on value.
 let lastGoodGraph = null;
+let autoPreviewAfterRun = false;
+let lastRunError = null;
 
 const graphKey = (output) => JSON.stringify(output);
 // The one save button, and the words every "press it again" sentence points back at.
@@ -119,6 +121,14 @@ async function engineState(onRetry) {
   return "no_answer";
 }
 
+async function startPanelSignIn() {
+  const health = await serveFetch("/health");
+  if (!Array.isArray(health.capabilities) || !health.capabilities.includes("device_login")) {
+    throw new Error("This engine needs an update for panel sign-in. In the machine's terminal, run `uv tool upgrade renest`, then restart `renest serve`. You can also use `renest login` in the terminal.");
+  }
+  return serveFetch("/login/start", { method: "POST", body: "{}" });
+}
+
 async function serveFetch(path, opts = {}) {
   const r = await api.fetchApi(`${BRIDGE}${path}`, {
     ...opts,
@@ -159,12 +169,101 @@ function fmtBytes(n) {
  * runs on UTC: packed at 02:17 in Beijing, it says yesterday. A name is for the person,
  * so the date in it is theirs — the browser is the one place that knows their time zone.
  * Only a trailing YYYY-MM-DD is swapped; a name the engine got from elsewhere is left alone. */
-function withLocalDate(name) {
-  if (typeof name !== "string") return name;
+function cleanModelName(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const parts = raw.replace(/\\/g, "/").split("/").filter(Boolean);
+  const file = parts[parts.length - 1] || "";
+  const stem = file.replace(/\.(safetensors|ckpt|pt|pth|bin|onnx|gguf|sft)$/i, "").trim();
+  const isGenericOrShard =
+    /^(model|diffusion_pytorch_model|pytorch_model|consolidated)([-_.].*)?$/i.test(stem) ||
+    /-\d{4,5}-of-\d{4,5}$/i.test(stem);
+  if (isGenericOrShard && parts.length >= 2) {
+    const parent = parts[parts.length - 2];
+    const genericFolders = new Set([
+      "models", "checkpoints", "diffusers", "unet", "diffusion_models",
+      "loras", "vae", "clip", "clip_vision", "text_encoders", "llm",
+      "controlnet", "upscale_models", "embeddings",
+    ]);
+    if (parent && !genericFolders.has(parent.toLowerCase())) {
+      return parent;
+    }
+  }
+  return stem;
+}
+
+function cleanNodePackName(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  return raw.replace(/^custom_nodes[\/\\]/, "").replace(/^ComfyUI[-_]/i, "").trim();
+}
+
+let currentPreviewItems = null;
+
+/** Name structure: [primary model] - [key lora] - [YYYY-MM-DD].
+ * If no model: [custom node pack] - [YYYY-MM-DD].
+ * Preserves browser local date rather than UTC. */
+function withLocalDate(name, preview) {
   const d = new Date();
-  const local = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-` +
+  const localDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-` +
     String(d.getDate()).padStart(2, "0");
-  return name.replace(/ \d{4}-\d{2}-\d{2}$/, ` ${local}`);
+
+  const p = preview || currentPreviewItems;
+  const items = (p && p.items) || {};
+  const rawModels = items.models || [];
+  const models = rawModels.filter((m) => {
+    if (!m) return false;
+    if (m.kind === "workflow" || m.kind === "input_asset") return false;
+    const rel = String(m.path || m.name || "").replace(/\\/g, "/");
+    const lower = rel.toLowerCase();
+    if (lower.includes("/custom_nodes/") || lower.startsWith("custom_nodes/")) return false;
+    if (lower.startsWith("recipes/")) return false;
+    if (!/\.(safetensors|ckpt|pt|pth|bin|onnx|gguf|sft)$/i.test(lower)) return false;
+    return true;
+  });
+  const nodes = (items.nodes || []).filter((n) => n.dep_role !== "host");
+
+  let mainModel = "";
+  let keyLora = "";
+
+  // 1. Identify key LoRA if present
+  const loraItem = models.find((m) => {
+    const p = (m.path || m.name || "").toLowerCase();
+    return p.includes("lora");
+  });
+  if (loraItem) {
+    keyLora = cleanModelName(loraItem.path || loraItem.name);
+  }
+
+  // 2. Identify primary checkpoint / base model
+  const nonLoraModels = models.filter((m) => {
+    const p = (m.path || m.name || "").toLowerCase();
+    return !p.includes("lora") && !p.includes("vae") && !p.includes("clip_vision");
+  });
+  if (nonLoraModels.length > 0) {
+    const checkpoint = nonLoraModels.find((m) => {
+      const p = (m.path || m.name || "").toLowerCase();
+      return p.includes("checkpoint") || p.includes("diffusion_model") || p.includes("unet");
+    }) || [...nonLoraModels].sort((a, b) => (Number(b.size_bytes) || 0) - (Number(a.size_bytes) || 0))[0];
+    
+    mainModel = cleanModelName(checkpoint.path || checkpoint.name);
+  }
+
+  const parts = [];
+  if (mainModel) {
+    parts.push(mainModel);
+    if (keyLora && keyLora.toLowerCase() !== mainModel.toLowerCase()) {
+      parts.push(keyLora);
+    }
+  } else if (nodes.length > 0) {
+    const firstNode = nodes[0].name ? cleanNodePackName(nodes[0].name) : "";
+    if (firstNode) parts.push(firstNode);
+  }
+
+  if (parts.length > 0) {
+    return `${parts.join(" - ")} - ${localDate}`;
+  }
+
+  if (typeof name !== "string") return `ComfyUI - ${localDate}`;
+  return name.replace(/ \d{4}-\d{2}-\d{2}$/, ` - ${localDate}`);
 }
 
 function el(tag, style, text) {
@@ -257,24 +356,125 @@ function localInsteadBtn(out, ctx) {
   return b;
 }
 
-/** This machine has no Renest sign-in: say so, hand over the one command, and point
- * someone without an account at the sign-up page. */
+let loginPollTimer = null;
+
+function stopLoginPoll() {
+  if (loginPollTimer) {
+    clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+}
+
+/** This machine has no Renest sign-in: start in-browser device approval,
+ * show the user code, and let the user approve with one click. */
 function drawSignIn(out, message, ctx) {
+  stopLoginPoll();
   out.replaceChildren();
   const box = el("div", S.box);
-  box.appendChild(el("div", "font-weight:600", "Sign this machine in first"));
-  box.appendChild(el("p", S.sub + ";margin-top:4px", message ||
-    "Local saving is free and needs no account. Connecting your machine is only needed to sync to your Renest drive or share hand-off restore codes. In its terminal, run:"));
-  const c = el("code", S.code, LOGIN_CMD);
-  c.appendChild(copyBtn(LOGIN_CMD));
-  box.appendChild(c);
-  box.appendChild(el("p", S.sub + ";margin-top:8px",
-    `It shows a code to approve in your browser. Then press "${(ctx && ctx.again) || SAVE_LABEL}" again.`));
-  const signUp = el("p", S.sub + ";margin-top:8px", "No Renest account yet? ");
-  signUp.appendChild(linkOut(REGISTER_URL, "Create one"));
-  box.appendChild(signUp);
+  box.appendChild(el("div", "font-weight:600;font-size:13px", "Sign this machine in to Renest"));
+  box.appendChild(el("p", S.sub + ";margin-top:4px;font-size:12px",
+    "Connecting your machine is only needed to sync to your Renest drive or share hand-off restore codes. Save on this machine is always free."));
+
+  const loginStatus = el("div", "margin-top:10px");
+  loginStatus.appendChild(el("p", S.sub + ";font-size:12px", "Starting sign-in…"));
+  box.appendChild(loginStatus);
+
   out.appendChild(box);
   if (ctx && ctx.recipe) out.appendChild(localInsteadBtn(out, ctx));
+
+  (async () => {
+    try {
+      const data = await startPanelSignIn();
+      if (!data.ok) {
+        throw new Error(data.error || "Sign-in start failed");
+      }
+      loginStatus.replaceChildren();
+      loginStatus.appendChild(el("div", S.sub + ";font-size:12px;margin-top:4px",
+        "Check that the approval page shows this code:"));
+
+      const codeRow = el("div", "display:flex;align-items:center;gap:10px;margin:8px 0");
+      const codeBox = el("div",
+        "font-family:monospace;font-size:22px;font-weight:700;letter-spacing:2px;padding:6px 12px;" +
+        "border:1px solid var(--border-color, #444);border-radius:6px;background:var(--comfy-input-bg, transparent)",
+        data.user_code || "?");
+      codeRow.appendChild(codeBox);
+      codeRow.appendChild(copyBtn(data.user_code || ""));
+      loginStatus.appendChild(codeRow);
+
+      const href = safeHttpUrl(data.verify_url);
+      if (href) {
+        const approveBtn = el("a", S.pri + ";display:block;text-align:center;text-decoration:none;margin-top:8px;padding:10px 16px",
+          "Open approval page in browser");
+        approveBtn.href = href;
+        approveBtn.target = "_blank";
+        approveBtn.rel = "noopener noreferrer";
+        loginStatus.appendChild(approveBtn);
+      }
+
+      loginStatus.appendChild(el("p", S.sub + ";margin-top:10px;font-size:12px",
+        "Waiting for you to approve in your browser…"));
+
+      const pollInterval = Math.max((Number(data.interval) || 3) * 1000, 2000);
+      loginPollTimer = setInterval(async () => {
+        try {
+          const pollData = await serveFetch("/login/poll", {
+            method: "POST",
+            body: JSON.stringify({ device_code: data.device_code }),
+          });
+          if (pollData.status === "approved") {
+            stopLoginPoll();
+            loginStatus.replaceChildren(
+              el("div", "color:#4cc38a;font-weight:600;font-size:13px;margin-top:6px",
+                `✓ This machine is signed in as ${pollData.account_email || "your account"}!`),
+              el("p", S.sub + ";font-size:12px;margin-top:4px", "Continuing save to your Renest drive…")
+            );
+            toast("success", "Machine signed in", `Connected as ${pollData.account_email || "your account"}`);
+            setTimeout(() => {
+              if (ctx && ctx.recipe) {
+                startPack(out, ctx.recipe, ctx.name, "drive", ctx);
+              } else if (ctx && ctx.again === SHOW_SAVED) {
+                openTakeback(out);
+              } else {
+                render();
+              }
+            }, 1200);
+          } else if (pollData.status === "denied" || pollData.status === "expired") {
+            stopLoginPoll();
+            loginStatus.replaceChildren(
+              el("p", "color:var(--error-text, #e5484d);margin-top:6px;font-size:12px",
+                pollData.error || `Sign-in was ${pollData.status}.`),
+              el("button", S.sec + ";margin-top:6px", "Try again")
+            );
+            loginStatus.lastChild.onclick = () => drawSignIn(out, message, ctx);
+          }
+        } catch {
+          // ignore transient poll drops
+        }
+      }, pollInterval);
+
+    } catch (err) {
+      loginStatus.replaceChildren(
+        el("p", "color:var(--error-text, #e5484d);font-size:12px", `Couldn't start sign-in: ${err.message}`),
+        el("button", S.sec + ";margin-top:6px", "Retry sign-in")
+      );
+      loginStatus.lastChild.onclick = () => drawSignIn(out, message, ctx);
+    }
+  })();
+
+  const details = document.createElement("details");
+  details.style.cssText = "margin-top:14px;font-size:12px;opacity:.8";
+  const summary = document.createElement("summary");
+  summary.style.cssText = "cursor:pointer;margin-bottom:6px";
+  summary.textContent = "Or sign in via terminal";
+  details.appendChild(summary);
+  const c = el("code", S.code, LOGIN_CMD);
+  c.appendChild(copyBtn(LOGIN_CMD));
+  details.appendChild(c);
+  box.appendChild(details);
+
+  const signUp = el("p", S.sub + ";margin-top:10px;font-size:12px", "No Renest account yet? ");
+  signUp.appendChild(linkOut(REGISTER_URL, "Create one"));
+  box.appendChild(signUp);
 }
 
 /** Start the real pack of a previewed run. ``destination`` is "drive" or "local"; the
@@ -328,6 +528,7 @@ const S = {
 
 function render() {
   if (!panelEl) return;
+  stopLoginPoll();
   // Drawn afresh (opened, a tab switched, "Check again"): whatever take-back was showing
   // is gone from the screen, so its session goes too.
   endTakeback();
@@ -458,36 +659,58 @@ async function drawInto(root) {
 
   // One way in (founder 2026-10-19): only a workflow that just ran to the end is saved.
   // What a nest is worth is the environment facts caught at that run, not the files alone.
-  root.appendChild(el("div", "font-weight:600", SAVE_LABEL));
-  root.appendChild(el("p", S.sub + ";font-size:12px",
+  const triggerBox = el("div", "display:flex;flex-direction:column;gap:8px");
+  triggerBox.appendChild(el("div", "font-weight:600", SAVE_LABEL));
+  triggerBox.appendChild(el("p", S.sub + ";font-size:12px",
     "Saves the workflow on the canvas with the models, custom nodes and locked dependencies " +
     "behind the run that just finished, and takes it back into this ComfyUI later from the " +
     "Take back tab."));
   const nestBtn = el("button", S.pri, SAVE_LABEL);
-  root.appendChild(nestBtn);
+  triggerBox.appendChild(nestBtn);
+  triggerBox.appendChild(el("p", S.sub + ";font-size:11px",
+    "Files are checked byte for byte. Taking them back later does not promise the workflow will run."));
+  root.appendChild(triggerBox);
+
   const out = el("div", "");
   root.appendChild(out);
-  root.appendChild(el("p", S.sub + ";font-size:11px",
-    "Files are checked byte for byte. Taking them back later does not promise the workflow will run."));
 
   nestBtn.onclick = async () => {
-    nestBtn.disabled = true;
-    nestBtn.textContent = "Previewing…";
-    out.replaceChildren();
+    triggerBox.style.display = "none";
+    out.replaceChildren(el("p", S.sub + ";padding:8px 0", "Scanning workflow, dependencies and models…"));
     try {
       const prompt = await app.graphToPrompt();
       if (!prompt.output || Object.keys(prompt.output).length === 0) {
+        triggerBox.style.display = "";
         out.appendChild(el("p", "opacity:.75",
           "The canvas is empty — load or build a workflow first. Renest saves runs that work; there's nothing to save yet."));
         return;
       }
       if (graphKey(prompt.output) !== lastGoodGraph) {
+        triggerBox.style.display = "";
+        out.replaceChildren();
         const hintBox = el("div", S.box + ";margin-top:6px");
         hintBox.appendChild(el("div", "font-weight:600;font-size:12px", "Run this workflow once first"));
         hintBox.appendChild(el("p", S.sub + ";margin-top:4px;font-size:11px", lastGoodGraph
           ? "This workflow has changed since its last run finished. Run it once more and let " +
             "it finish — Renest only saves a run that worked."
-          : "Click Queue Prompt to run this workflow once and let it finish first — Renest only saves a run that worked so all dependencies can be verified."));
+          : "Run this workflow once and let it finish first — Renest only saves a run that worked so all dependencies and loaded models can be verified."));
+        const runBtn = el("button", S.pri + ";margin-top:8px;width:100%", "Run workflow to capture");
+        runBtn.onclick = async () => {
+          runBtn.disabled = true;
+          runBtn.textContent = "Running workflow in ComfyUI…";
+          lastRunError = null;
+          autoPreviewAfterRun = true;
+          try {
+            await app.queuePrompt(0, 1);
+          } catch (err) {
+            autoPreviewAfterRun = false;
+            runBtn.disabled = false;
+            runBtn.textContent = "Run workflow to capture";
+            hintBox.appendChild(el("p", "color:var(--error-text, #e5484d);font-size:11px;margin-top:6px",
+              `Could not start workflow: ${err.message || err}`));
+          }
+        };
+        hintBox.appendChild(runBtn);
         out.appendChild(hintBox);
         return;
       }
@@ -500,14 +723,30 @@ async function drawInto(root) {
       const preview = await serveFetch("/pack", { method: "POST", body: JSON.stringify(body) });
       drawPreview(out, preview, recipe, {
         again: SAVE_LABEL, cleanable: true, models: (preview.items || {}).models || [],
+        onBack: () => {
+          out.replaceChildren();
+          triggerBox.style.display = "";
+          nestBtn.disabled = false;
+          nestBtn.textContent = SAVE_LABEL;
+        },
       });
     } catch (e) {
+      triggerBox.style.display = "";
       out.appendChild(el("p", "color:var(--error-text, #e5484d)", `Preview failed: ${e.message}`));
     } finally {
       nestBtn.disabled = false;
       nestBtn.textContent = SAVE_LABEL;
     }
   };
+
+  if (lastRunError) {
+    out.appendChild(el("p", "color:var(--error-text, #e5484d);font-size:12px;margin-top:6px",
+      `Last workflow run failed: ${lastRunError}`));
+  }
+  if (autoPreviewAfterRun && lastRunFlag && lastGoodGraph) {
+    autoPreviewAfterRun = false;
+    nestBtn.click();
+  }
 }
 
 /** A list that shows its first few rows and opens the rest on a click — "… and 3 more"
@@ -571,7 +810,16 @@ function cleanableBlock(models) {
 }
 
 function drawPreview(out, preview, recipe, opts = {}) {
+  currentPreviewItems = preview;
   out.replaceChildren();
+  if (opts && opts.onBack) {
+    const topBar = el("div", "display:flex;align-items:center;justify-content:space-between;margin-bottom:8px");
+    const backBtn = el("button", S.sec + ";font-size:12px;padding:3px 10px;cursor:pointer", "← Back to canvas");
+    backBtn.onclick = opts.onBack;
+    topBar.appendChild(backBtn);
+    topBar.appendChild(el("span", S.sub + ";font-size:11px", "Ready to nest"));
+    out.appendChild(topBar);
+  }
   const box = el("div", S.box + ";display:flex;flex-direction:column;gap:8px");
 
   const headRow = el("div", "display:flex;justify-content:space-between;align-items:baseline");
@@ -675,20 +923,39 @@ function drawPreview(out, preview, recipe, opts = {}) {
     out.appendChild(warn);
   }
 
-  out.appendChild(el("p", S.sub + ";margin-top:8px;font-size:12px",
-    "Save it to your Renest drive (1 free slot kept for 7 days, or keep permanently with Plus; " +
-    "you approve each upload once in your browser), or keep it on this machine only, free."));
+  // Professional concise value banner
+  const valueCard = el("div",
+    "margin-top:10px;padding:9px 12px;border:1px solid var(--border-color, #444);border-radius:6px;" +
+    "background:var(--comfy-menu-bg, transparent);font-size:11px;line-height:1.5;display:flex;flex-direction:column;gap:3px");
+  const vTop = el("div", "display:flex;justify-content:space-between;align-items:center;font-weight:600");
+  vTop.appendChild(el("span", "color:#4cc38a", "Renest Cloud · 1 free active slot"));
+  vTop.appendChild(el("span", "font-family:monospace;opacity:.65", "SHA-256 verified"));
+  const vDesc = el("div", "opacity:.8",
+    "Packs models, custom nodes, exact package versions, and workflow. Rebuild on another machine with a 4-minute restore code — or keep on this machine only, free.");
+  valueCard.append(vTop, vDesc);
+  out.appendChild(valueCard);
+
+  const nameLabel = el("div", "display:flex;justify-content:space-between;align-items:baseline;margin-top:10px;margin-bottom:3px;font-size:11px");
+  nameLabel.appendChild(el("span", "font-weight:600;opacity:.8", "Nest name"));
+  nameLabel.appendChild(el("span", "opacity:.6", "model - lora - date"));
+  out.appendChild(nameLabel);
 
   const nameInput = el("input",
-    "width:100%;box-sizing:border-box;margin-top:10px;padding:8px 10px;font-size:13px;" +
+    "width:100%;box-sizing:border-box;padding:8px 10px;font-size:13px;" +
     "border:1px solid var(--border-color, #555);border-radius:6px;background:var(--comfy-input-bg, transparent);color:inherit");
-  nameInput.value = withLocalDate(preview.default_name) || "my-run";
+  nameInput.value = withLocalDate(preview.default_name);
   out.appendChild(nameInput);
-  const buttons = el("div", "display:flex;flex-wrap:wrap;gap:8px;margin-top:8px");
-  const toLocal = el("button", S.pri, "Save on this machine only");
+
+  const buttons = el("div", "display:flex;flex-direction:column;gap:8px;margin-top:10px");
   const toDrive = el("button", S.sec, "Save to my Renest drive (1 free slot · 7 days)");
+  toDrive.style.cssText += ";width:100%;text-align:center;padding:8px 14px";
+  const toLocal = el("button", S.pri, "Save on this machine only");
+  toLocal.style.cssText += ";width:100%;text-align:center;padding:10px 14px";
   buttons.append(toLocal, toDrive);
   out.appendChild(buttons);
+
+  out.appendChild(el("p", S.sub + ";margin-top:6px;font-size:11px;text-align:center",
+    "Files are checked byte for byte. Taking them back later does not promise the workflow will run."));
 
   const ctx = { ...opts, outDir: preview.out_dir };
   const go = async (btn, destination) => {
@@ -1332,6 +1599,22 @@ app.registerExtension({
     }
     // Leaving the page ends a take-back too; keepalive lets the close go out as it unloads.
     window.addEventListener("pagehide", () => endTakeback(true));
+    api.addEventListener("execution_error", (ev) => {
+      const d = (ev && ev.detail) || {};
+      const msg = d.exception_message || d.node_type || "Workflow execution failed in ComfyUI.";
+      lastRunError = String(msg);
+      if (autoPreviewAfterRun) {
+        autoPreviewAfterRun = false;
+        if (panelEl && activeTab === "save") render();
+      }
+    });
+    api.addEventListener("execution_interrupted", () => {
+      lastRunError = "Workflow execution was interrupted.";
+      if (autoPreviewAfterRun) {
+        autoPreviewAfterRun = false;
+        if (panelEl && activeTab === "save") render();
+      }
+    });
     // The moment a run succeeds is the moment worth saving — this tool only ever
     // reproduces runs that already worked, so that is exactly when to offer it.
     api.addEventListener("execution_success", async () => {
@@ -1341,6 +1624,7 @@ app.registerExtension({
       } catch {
         lastGoodGraph = null; // could not read the canvas: the panel asks for another run
       }
+      lastRunError = null;
       // No "before the machine disappears" here: until the nest is in the cloud drive it
       // sits on this machine's own disk, and a warning that implies otherwise misleads.
       toast("info", "Run succeeded", "You can nest it from the Renest tab.");
