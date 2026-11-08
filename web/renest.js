@@ -48,6 +48,8 @@ const DRIVE_REJECTED = "DRIVE_REJECTED";
 let panelEl = null;
 let pollTimer = null;
 let lastRunFlag = false; // a run succeeded since panel last rendered
+let runInProgress = false;
+let runStateKnown = false;
 // The graph that last ran to the end, as ComfyUI runs it, read the moment the run
 // finished. Renest only saves runs that worked, so the panel only nests the canvas
 // when it is still exactly this graph. Read at the end of the run rather than when
@@ -174,18 +176,31 @@ function cleanModelName(raw) {
   const parts = raw.replace(/\\/g, "/").split("/").filter(Boolean);
   const file = parts[parts.length - 1] || "";
   const stem = file.replace(/\.(safetensors|ckpt|pt|pth|bin|onnx|gguf|sft)$/i, "").trim();
+
+  // If inside diffusers/<ModelName>/..., the model name is <ModelName>
+  const lowerParts = parts.map((p) => p.toLowerCase());
+  const diffusersIdx = lowerParts.lastIndexOf("diffusers");
+  if (diffusersIdx !== -1 && diffusersIdx + 1 < parts.length) {
+    const modelDir = parts[diffusersIdx + 1];
+    if (modelDir !== file) {
+      return modelDir;
+    }
+  }
+
   const isGenericOrShard =
     /^(model|diffusion_pytorch_model|pytorch_model|consolidated)([-_.].*)?$/i.test(stem) ||
     /-\d{4,5}-of-\d{4,5}$/i.test(stem);
   if (isGenericOrShard && parts.length >= 2) {
-    const parent = parts[parts.length - 2];
     const genericFolders = new Set([
       "models", "checkpoints", "diffusers", "unet", "diffusion_models",
-      "loras", "vae", "clip", "clip_vision", "text_encoders", "llm",
-      "controlnet", "upscale_models", "embeddings",
+      "loras", "vae", "clip", "clip_vision", "text_encoders", "text_encoder", "llm",
+      "controlnet", "upscale_models", "embeddings", "transformer", "tokenizer", "scheduler",
     ]);
-    if (parent && !genericFolders.has(parent.toLowerCase())) {
-      return parent;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      const p = parts[i];
+      if (!genericFolders.has(p.toLowerCase())) {
+        return p;
+      }
     }
   }
   return stem;
@@ -373,7 +388,7 @@ function drawSignIn(out, message, ctx) {
   const box = el("div", S.box);
   box.appendChild(el("div", "font-weight:600;font-size:13px", "Sign this machine in to Renest"));
   box.appendChild(el("p", S.sub + ";margin-top:4px;font-size:12px",
-    "Connecting your machine is only needed to sync to your Renest drive or share hand-off restore codes. Save on this machine is always free."));
+    "Sign in to save to your Renest drive or use hand-off restore codes. You can save on this machine without signing in."));
 
   const loginStatus = el("div", "margin-top:10px");
   loginStatus.appendChild(el("p", S.sub + ";font-size:12px", "Starting sign-in…"));
@@ -443,7 +458,7 @@ function drawSignIn(out, message, ctx) {
             loginStatus.replaceChildren(
               el("p", "color:var(--error-text, #e5484d);margin-top:6px;font-size:12px",
                 pollData.error || `Sign-in was ${pollData.status}.`),
-              el("button", S.sec + ";margin-top:6px", "Try again")
+              el("button", S.pri + ";margin-top:6px", "Try again")
             );
             loginStatus.lastChild.onclick = () => drawSignIn(out, message, ctx);
           }
@@ -455,7 +470,7 @@ function drawSignIn(out, message, ctx) {
     } catch (err) {
       loginStatus.replaceChildren(
         el("p", "color:var(--error-text, #e5484d);font-size:12px", `Couldn't start sign-in: ${err.message}`),
-        el("button", S.sec + ";margin-top:6px", "Retry sign-in")
+        el("button", S.pri + ";margin-top:6px", "Retry sign-in")
       );
       loginStatus.lastChild.onclick = () => drawSignIn(out, message, ctx);
     }
@@ -477,6 +492,45 @@ function drawSignIn(out, message, ctx) {
   box.appendChild(signUp);
 }
 
+const ACTIVE_JOB_KEY = "renest_active_pack_job";
+
+function saveActiveJob(jobId, ctx) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({
+      jobId,
+      ctx,
+      savedAt: Date.now(),
+    }));
+  } catch {}
+}
+
+function clearActiveJob(jobId) {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const raw = localStorage.getItem(ACTIVE_JOB_KEY);
+    if (!raw) return;
+    if (!jobId) {
+      localStorage.removeItem(ACTIVE_JOB_KEY);
+      return;
+    }
+    const data = JSON.parse(raw);
+    if (data.jobId === jobId) {
+      localStorage.removeItem(ACTIVE_JOB_KEY);
+    }
+  } catch {}
+}
+
+function getActiveJob() {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(ACTIVE_JOB_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Start the real pack of a previewed run. ``destination`` is "drive" or "local"; the
  * machine decides everything else (see the bridge). */
 async function startPack(out, recipe, name, destination, ctx) {
@@ -492,6 +546,7 @@ async function startPack(out, recipe, name, destination, ctx) {
     }
     const body = { ...recipe, name, destination };
     const res = await serveFetch("/pack", { method: "POST", body: JSON.stringify(body) });
+    saveActiveJob(res.job_id, job);
     followJob(out, res.job_id, job);
     return true;
   } catch (e) {
@@ -653,13 +708,28 @@ async function drawInto(root) {
     return;
   }
 
-  status.textContent = lastRunFlag
-    ? "✓ Run completed — dependencies and models captured."
-    : "Engine ready. Run your workflow once to capture working dependencies and models.";
+  const active = typeof getActiveJob === "function" ? getActiveJob() : null;
+  if (active && active.jobId) {
+    try {
+      const job = await serveFetch(`/jobs/${active.jobId}`);
+      if (job && (job.state === "running" || job.state === "queued" || (job.state === "succeeded" && Date.now() - (active.savedAt || 0) < 3600000))) {
+        status.remove();
+        const out = el("div", "");
+        root.appendChild(out);
+        followJob(out, active.jobId, active.ctx || {});
+        return;
+      } else {
+        if (typeof clearActiveJob === "function") clearActiveJob(active.jobId);
+      }
+    } catch {
+      // If serve is unreachable or job not found, fall through to normal save view
+    }
+  }
 
   // One way in (founder 2026-10-19): only a workflow that just ran to the end is saved.
   // What a nest is worth is the environment facts caught at that run, not the files alone.
   const triggerBox = el("div", "display:flex;flex-direction:column;gap:8px");
+  triggerBox.style.display = "none";
   triggerBox.appendChild(el("div", "font-weight:600", SAVE_LABEL));
   triggerBox.appendChild(el("p", S.sub + ";font-size:12px",
     "Saves the workflow on the canvas with the models, custom nodes and locked dependencies " +
@@ -680,22 +750,34 @@ async function drawInto(root) {
     try {
       const prompt = await app.graphToPrompt();
       if (!prompt.output || Object.keys(prompt.output).length === 0) {
-        triggerBox.style.display = "";
+        triggerBox.style.display = "none";
         out.appendChild(el("p", "opacity:.75",
           "The canvas is empty — load or build a workflow first. Renest saves runs that work; there's nothing to save yet."));
+        const check = el("button", S.sec, "Check workflow");
+        check.onclick = render;
+        out.appendChild(check);
         return;
       }
-      if (graphKey(prompt.output) !== lastGoodGraph) {
-        triggerBox.style.display = "";
+      if (runInProgress || !lastRunFlag || graphKey(prompt.output) !== lastGoodGraph) {
+        triggerBox.style.display = "none";
         out.replaceChildren();
         const hintBox = el("div", S.box + ";margin-top:6px");
-        hintBox.appendChild(el("div", "font-weight:600;font-size:12px", "Run this workflow once first"));
-        hintBox.appendChild(el("p", S.sub + ";margin-top:4px;font-size:11px", lastGoodGraph
+        hintBox.appendChild(el("div", "font-weight:600;font-size:12px", runInProgress ? "Workflow is running" : "Run this workflow once first"));
+        hintBox.appendChild(el("p", S.sub + ";margin-top:4px;font-size:11px", runInProgress
+          ? "Wait for this workflow to finish. Saving becomes available after a successful run."
+          : lastGoodGraph
           ? "This workflow has changed since its last run finished. Run it once more and let " +
             "it finish — Renest only saves a run that worked."
           : "Run this workflow once and let it finish first — Renest only saves a run that worked so all dependencies and loaded models can be verified."));
-        const runBtn = el("button", S.pri + ";margin-top:8px;width:100%", "Run workflow to capture");
+        const runBtn = el("button", S.pri + ";margin-top:8px;width:100%",
+          runInProgress ? "Running workflow in ComfyUI…" : "Run workflow to capture");
+        runBtn.disabled = runInProgress;
         runBtn.onclick = async () => {
+          runStateKnown = true;
+          runInProgress = true;
+          lastRunFlag = false;
+          triggerBox.style.display = "none";
+          status.textContent = "Workflow running in ComfyUI — waiting for it to finish.";
           runBtn.disabled = true;
           runBtn.textContent = "Running workflow in ComfyUI…";
           lastRunError = null;
@@ -704,6 +786,8 @@ async function drawInto(root) {
             await app.queuePrompt(0, 1);
           } catch (err) {
             autoPreviewAfterRun = false;
+            runInProgress = false;
+            status.textContent = "Workflow did not start. Try running it again.";
             runBtn.disabled = false;
             runBtn.textContent = "Run workflow to capture";
             hintBox.appendChild(el("p", "color:var(--error-text, #e5484d);font-size:11px;margin-top:6px",
@@ -731,7 +815,7 @@ async function drawInto(root) {
         },
       });
     } catch (e) {
-      triggerBox.style.display = "";
+      triggerBox.style.display = lastRunFlag && !runInProgress ? "" : "none";
       out.appendChild(el("p", "color:var(--error-text, #e5484d)", `Preview failed: ${e.message}`));
     } finally {
       nestBtn.disabled = false;
@@ -739,13 +823,35 @@ async function drawInto(root) {
     }
   };
 
+  // Readiness decides which action exists; clicking Save is not a prerequisite
+  // for discovering that a workflow must run first. Also covers reopening mid-run.
+  try {
+    if (!runStateKnown) {
+      const response = await api.fetchApi("/queue");
+      const queue = response.ok ? await response.json() : null;
+      if (queue && !runStateKnown) {
+        runInProgress = !!(queue.queue_running?.length || queue.queue_pending?.length);
+      }
+    }
+  } catch { /* Keep the execution events' state if the queue cannot be read. */ }
+  status.textContent = runInProgress
+    ? "Workflow running in ComfyUI — waiting for it to finish."
+    : lastRunFlag
+    ? "✓ Workflow completed — ready to review what will be saved."
+    : "Engine ready. Run your workflow once to capture working dependencies and models.";
+  const current = await app.graphToPrompt();
+  if (runInProgress || !lastRunFlag || !lastGoodGraph || graphKey(current.output) !== lastGoodGraph) {
+    await nestBtn.onclick();
+  } else {
+    triggerBox.style.display = "";
+    if (autoPreviewAfterRun) {
+      autoPreviewAfterRun = false;
+      nestBtn.click();
+    }
+  }
   if (lastRunError) {
     out.appendChild(el("p", "color:var(--error-text, #e5484d);font-size:12px;margin-top:6px",
       `Last workflow run failed: ${lastRunError}`));
-  }
-  if (autoPreviewAfterRun && lastRunFlag && lastGoodGraph) {
-    autoPreviewAfterRun = false;
-    nestBtn.click();
   }
 }
 
@@ -809,6 +915,96 @@ function cleanableBlock(models) {
   return box;
 }
 
+function groupPreviewWarnings(warnings, groups) {
+  const sections = groups?.sections;
+  if (sections && ["review", "hand_off", "unverified", "information"].every(k => Array.isArray(sections[k]))) {
+    return { important: sections.review, handOff: sections.hand_off,
+      unverified: sections.unverified, information: sections.information,
+      otherModels: groups.other_models || [] };
+  }
+  // Older engines provide only warnings: keep all of them visible as limits.
+  if (!groups || !Array.isArray(groups.limits) || !Array.isArray(groups.other_models)) {
+    return { important: [...warnings], otherModels: [] };
+  }
+  return { important: [...groups.limits], otherModels: [...groups.other_models] };
+}
+
+function previewOrder(a, b) {
+  return String(a).localeCompare(String(b), "en", { numeric: true });
+}
+
+/** Assign each asset once, by its most specific declared directory. */
+function organizePreviewFiles(preview) {
+  const items = preview.items || {};
+  const directories = (preview.directory_models || []).map(d => ({ ...d, files: [] }));
+  const nodes = (items.nodes || []).filter(n => n.dep_role !== "host").map(n => ({ ...n, files: [] }));
+  const owners = [...directories, ...nodes].filter(d => d.path)
+    .sort((a, b) => b.path.length - a.path.length);
+  const other = [];
+  for (const file of items.models || []) {
+    const owner = owners.find(d => file.path?.startsWith(d.path.replace(/\/$/, "") + "/"));
+    (owner ? owner.files : other).push(file);
+  }
+  directories.sort((a, b) => previewOrder(a.path, b.path));
+  nodes.sort((a, b) => previewOrder(a.path || a.name, b.path || b.name));
+  other.sort((a, b) => previewOrder(a.path || a.name, b.path || b.name));
+  return { directories, nodes, other };
+}
+
+function previewFileRow(file, label) {
+  const row = el("div", "display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:baseline;padding:3px 0;font-size:12.5px");
+  row.title = file.root && file.root !== "env" ? `${file.root}: ${file.path}` : (file.path || file.name || "");
+  row.append(pathNode(label || file.path || file.name || "?", "min-width:0;overflow-wrap:anywhere"),
+    el("span", "font-family:monospace;white-space:nowrap", fmtBytes(file.size_bytes ?? file.approx_bytes ?? 0)));
+  return row;
+}
+
+function previewFolder(title, count, size, rows, open = false) {
+  const details = document.createElement("details");
+  details.open = open;
+  details.style.cssText = "padding:5px 0;font-size:12.5px";
+  const summary = el("summary", "cursor:pointer;overflow-wrap:anywhere;line-height:1.6");
+  summary.append(el("span", "font-weight:600", title),
+    el("span", "margin-left:8px;font-weight:normal", [count, size].filter(Boolean).join(" · ")));
+  const list = el("div", "padding:4px 0 0 12px");
+  rows.forEach(row => list.appendChild(row));
+  details.append(summary, list);
+  return details;
+}
+
+/** Files have a real parent/child structure; arrival order carries no meaning. */
+function previewFileTree(files, base = "") {
+  const prefixRows = [];
+  if (!base && files.length) {
+    const parts = (files[0].path || files[0].name || "?").split("/").slice(0, -1);
+    while (parts.length && !files.every(f => (f.path || f.name || "?").startsWith(parts.join("/") + "/"))) parts.pop();
+    base = parts.join("/");
+    if (base) prefixRows.push(pathNode(base, "font-size:12.5px;overflow-wrap:anywhere;margin-bottom:5px"));
+  }
+  const tree = { children: new Map() };
+  for (const file of files) {
+    const path = file.path || file.name || "?";
+    const rel = base && path.startsWith(base + "/") ? path.slice(base.length + 1) : path;
+    let node = tree;
+    for (const name of rel.split("/")) {
+      if (!node.children.has(name)) node.children.set(name, { name, children: new Map(), files: [], count: 0, bytes: 0 });
+      node = node.children.get(name);
+      node.count++;
+      node.bytes += Number(file.size_bytes ?? file.approx_bytes) || 0;
+    }
+    node.files.push(file);
+  }
+  function rows(node) {
+    return [...node.children.values()].sort((a, b) =>
+      Number(!!b.children.size) - Number(!!a.children.size) || previewOrder(a.name, b.name))
+      .flatMap(child => [
+        ...(child.children.size ? [previewFolder(child.name, `${child.count} file${child.count === 1 ? "" : "s"}`, fmtBytes(child.bytes), rows(child))] : []),
+        ...child.files.map(file => previewFileRow(file, child.name)),
+      ]);
+  }
+  return [...prefixRows, ...rows(tree)];
+}
+
 function drawPreview(out, preview, recipe, opts = {}) {
   currentPreviewItems = preview;
   out.replaceChildren();
@@ -835,92 +1031,108 @@ function drawPreview(out, preview, recipe, opts = {}) {
   const deps = items.deps || [];
 
   const summaryLine = el("div", "display:flex;justify-content:space-between;font-size:11px;opacity:.75;padding-bottom:2px");
-  summaryLine.appendChild(el("span", "", `${models.length} model${models.length === 1 ? "" : "s"} · ${customNodes.length} custom node${customNodes.length === 1 ? "" : "s"}`));
-  summaryLine.appendChild(el("span", "", "dependencies locked"));
+  const modelLabel = Number.isInteger(preview.model_count)
+    ? `${preview.model_count} model${preview.model_count === 1 ? "" : "s"} · ` : "";
+  summaryLine.appendChild(el("span", "", `${modelLabel}${models.length} file${models.length === 1 ? "" : "s"} · ${customNodes.length} custom node${customNodes.length === 1 ? "" : "s"}`));
+  summaryLine.appendChild(el("span", "", deps.length ? "dependency list captured" : "dependency list unavailable"));
   box.appendChild(summaryLine);
 
-  function createFolder(title, countText, sizeText, rows, defaultOpen = false) {
-    const details = document.createElement("details");
-    if (defaultOpen) details.open = true;
-    details.style.cssText = "border:1px solid var(--border-color, #444);border-radius:6px;background:var(--comfy-input-bg, transparent);overflow:hidden";
-
-    const summary = document.createElement("summary");
-    summary.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:6px 10px;cursor:pointer;font-size:12px;user-select:none;font-weight:600";
-
-    const left = el("span", "display:flex;align-items:center;gap:6px");
-    left.appendChild(document.createTextNode(title));
-    if (countText) left.appendChild(el("span", "font-size:11px;opacity:.6;font-weight:normal", `(${countText})`));
-
-    const right = el("span", "font-family:monospace;font-size:11px;opacity:.8;font-weight:normal", sizeText || "");
-    summary.append(left, right);
-    details.appendChild(summary);
-
-    const list = el("div", "padding:4px 10px 8px 10px;display:flex;flex-direction:column;gap:3px;border-top:1px solid var(--border-color, #333)");
-    rows.forEach((r) => list.appendChild(r));
-    details.appendChild(list);
-    return details;
+  const organized = organizePreviewFiles(preview);
+  const folders = el("div", "margin-top:6px;border-top:1px solid var(--border-color, #444);padding-top:6px");
+  for (const directory of organized.directories) {
+    const rows = [el("div", "font-size:12.5px;overflow-wrap:anywhere;margin-bottom:5px", directory.path),
+      el("div", "font-size:12.5px;margin-bottom:5px",
+        `${directory.included_count} files included · ${directory.excluded_count} excluded`),
+      ...previewFileTree(directory.files, directory.path)];
+    if (directory.excluded_paths?.length) {
+      const excluded = [...directory.excluded_paths].sort(previewOrder).map(path => {
+        const row = el("div", "font-size:12.5px;overflow-wrap:anywhere;padding:3px 0", path);
+        return row;
+      });
+      rows.push(previewFolder("Review excluded files", String(directory.excluded_count), "", excluded));
+    }
+    const bytes = directory.files.reduce((n, f) => n + (Number(f.size_bytes ?? f.approx_bytes) || 0), 0);
+    folders.appendChild(previewFolder(directory.path.split("/").pop(),
+      `${directory.included_count} files`, fmtBytes(bytes), rows, organized.directories.length === 1));
   }
-
-  const folders = el("div", "display:flex;flex-direction:column;gap:6px;margin-top:2px");
-  if (models.length) {
-    const modelsBytes = models.reduce((n, m) => n + (Number(m.size_bytes ?? m.approx_bytes) || 0), 0);
-    const modelRows = models.map((m) => {
-      const size = m.size_bytes ?? m.approx_bytes;
-      const row = el("div", "display:flex;justify-content:space-between;align-items:baseline;padding:2px 0;font-family:monospace;font-size:11px;opacity:.85");
-      row.append(pathNode(m.path || m.name || "?", "min-width:0;flex:1;overflow-wrap:anywhere"),
-        el("span", "flex:none;margin-left:8px", size ? fmtBytes(size) : ""));
-      return row;
-    });
-    folders.appendChild(createFolder("Models", String(models.length), fmtBytes(modelsBytes), modelRows, true));
+  if (organized.other.length) {
+    folders.appendChild(previewFolder("Other model and supporting files", `${organized.other.length} files`, "",
+      previewFileTree(organized.other), !organized.directories.length));
   }
-
-  if (customNodes.length) {
-    const nodeRows = customNodes.map((n) => {
-      const row = el("div", "display:flex;justify-content:space-between;align-items:baseline;padding:2px 0;font-size:11px;opacity:.85");
-      row.appendChild(pathNode(n.name || n.path || "?", "min-width:0;flex:1;overflow-wrap:anywhere;font-family:monospace"));
-      const tag = el("span", "flex:none;margin-left:8px;font-size:10px;opacity:.75", "locked");
-      row.appendChild(tag);
-      return row;
-    });
-    folders.appendChild(createFolder("Custom nodes", String(customNodes.length), "locked", nodeRows, false));
+  if (organized.nodes.length) {
+    const rows = organized.nodes.map(node => previewFolder(node.name || node.path, "code captured", "", [
+      ...(node.path ? [el("div", "overflow-wrap:anywhere", node.path)] : []),
+      ...previewFileTree(node.files, node.path),
+    ]));
+    folders.appendChild(previewFolder("Custom nodes", String(customNodes.length), "", rows));
   }
-
-  const depItems = [...hostNodes, ...deps];
+  const depItems = [...hostNodes, ...deps].sort((a, b) => previewOrder(a.path || a.name, b.path || b.name));
   if (depItems.length) {
-    const depRows = depItems.map((d) => {
-      const row = el("div", "display:flex;justify-content:space-between;align-items:baseline;padding:2px 0;font-size:11px;opacity:.85");
-      row.appendChild(el("span", "min-width:0;flex:1;overflow-wrap:anywhere;font-family:monospace", d.name || (d.dep_role === "host" ? "ComfyUI core" : "python_lock")));
-      const tag = el("span", "flex:none;margin-left:8px;font-size:10px;opacity:.7", d.dep_role === "host" ? "host" : "uv");
-      row.appendChild(tag);
-      return row;
-    });
-    folders.appendChild(createFolder("Environment & locks", String(depItems.length), "verified", depRows, false));
+    const rows = depItems.map(d => el("div", "padding:3px 0;font-size:12.5px;overflow-wrap:anywhere",
+      `${d.name || d.path || "Python dependencies"} · ${d.dep_role === "host" ? "application code captured" : "dependency list captured"}`));
+    folders.appendChild(previewFolder("Environment & dependencies", String(depItems.length), "", rows));
   }
   box.appendChild(folders);
 
   if (preview.out_dir) {
-    const where = el("div", "font-size:11px;opacity:.6;margin-top:6px", "Packed on this machine in");
+    const where = el("div", "font-size:11px;opacity:.6;margin-top:6px", "Local save location");
     where.appendChild(el("div", "font-family:monospace;overflow-wrap:anywhere;opacity:.9",
       preview.out_dir));
     box.appendChild(where);
   }
   out.appendChild(box);
 
-  const warnings = preview.warnings || [];
+  const { important: warnings, otherModels, handOff = [], unverified = [], information = [] } = groupPreviewWarnings(preview.warnings || [], preview.warning_groups);
+  function warningRow(text) {
+    const row = el("div", "display:flex;gap:6px;font-size:13px;opacity:.85;padding:2px 0");
+    row.appendChild(el("span", "flex:none", "·"));
+    row.appendChild(el("span", "min-width:0;overflow-wrap:anywhere", text));
+    return row;
+  }
+  function warningDetail(text) {
+    if (text.length <= 240) return warningRow(text);
+    const breaks = [text.indexOf(": "), text.indexOf(". ")].filter(i => i >= 24 && i <= 160);
+    const cut = breaks.length ? Math.min(...breaks) : 160;
+    return previewFolder(text.slice(0, cut) + (breaks.length ? "" : "…"), "", "", [warningRow(text)]);
+  }
   if (warnings.length) {
+    const structured = Array.isArray(preview.warning_groups?.sections?.review);
     const warn = el("div", S.box + ";margin-top:8px;border-color:var(--warning-border, #8a6d1f)");
     warn.appendChild(el("div", "font-weight:600;margin-bottom:4px",
-      `Worth reading before you save (${warnings.length})`));
-    for (const w of warnings.slice(0, 6)) {
-      const row = el("div", "display:flex;gap:6px;font-size:11px;opacity:.8;padding:2px 0");
-      row.appendChild(el("span", "flex:none", "·"));
-      row.appendChild(el("span", "min-width:0;overflow-wrap:anywhere", w));
-      warn.appendChild(row);
+      structured ? `Review before saving (${warnings.length} notices)` : `Worth reading before you save (${warnings.length})`));
+    for (const w of structured ? warnings : warnings.slice(0, 6)) {
+      warn.appendChild(structured ? warningDetail(w) : warningRow(w));
     }
-    if (warnings.length > 6) {
-      warn.appendChild(el("div", "font-size:11px;opacity:.5", `… and ${warnings.length - 6} more`));
+    if (!structured && warnings.length > 6) {
+      const more = document.createElement("details");
+      more.appendChild(el("summary", "font-size:13px;cursor:pointer;margin-top:6px",
+        `Show ${warnings.length - 6} more notices`));
+      for (const w of warnings.slice(6)) more.appendChild(warningRow(w));
+      warn.appendChild(more);
     }
     out.appendChild(warn);
+  }
+  for (const [title, lines, explanation] of [
+    ["Hand-off restrictions", handOff, "These notices affect handing this nest to another person. Review the file licences and download requirements before handing it off."],
+    ["Unconfirmed file checks", unverified, "These are candidates found by scanning names and scripts. They are not confirmed reads from this workflow."],
+    ["Capture details", information, "How the files and dependency list were collected."],
+  ]) {
+    if (!lines.length) continue;
+    const rows = [el("p", "font-size:12.5px;margin:4px 0 8px", explanation)];
+    for (const text of lines) {
+      rows.push(warningDetail(text));
+    }
+    const section = previewFolder(title, `${lines.length} notices`, "", rows);
+    section.style.cssText += ";margin-top:8px;border-top:1px solid var(--border-color, #444)";
+    out.appendChild(section);
+  }
+  if (otherModels.length) {
+    const details = document.createElement("details");
+    details.style.cssText = "margin-top:8px;font-size:13px";
+    details.appendChild(el("summary", "cursor:pointer",
+      `Other models not included (${otherModels.length} notes)`));
+    for (const w of otherModels) details.appendChild(warningRow(w));
+    out.appendChild(details);
   }
 
   // Professional concise value banner
@@ -947,11 +1159,11 @@ function drawPreview(out, preview, recipe, opts = {}) {
   out.appendChild(nameInput);
 
   const buttons = el("div", "display:flex;flex-direction:column;gap:8px;margin-top:10px");
-  const toDrive = el("button", S.sec, "Save to my Renest drive (1 free slot · 7 days)");
-  toDrive.style.cssText += ";width:100%;text-align:center;padding:8px 14px";
-  const toLocal = el("button", S.pri, "Save on this machine only");
-  toLocal.style.cssText += ";width:100%;text-align:center;padding:10px 14px";
-  buttons.append(toLocal, toDrive);
+  const toDrive = el("button", S.pri, "Save to my Renest drive (1 free slot · 7 days)");
+  toDrive.style.cssText += ";width:100%;text-align:center;padding:10px 14px";
+  const toLocal = el("button", S.sec, "Save on this machine only");
+  toLocal.style.cssText += ";width:100%;text-align:center;padding:8px 14px";
+  buttons.append(toDrive, toLocal);
   out.appendChild(buttons);
 
   out.appendChild(el("p", S.sub + ";margin-top:6px;font-size:11px;text-align:center",
@@ -1020,6 +1232,7 @@ function followJob(out, jobId, ctx = {}) {
   // heading and the "Uploading" stage line read as one thing, not two.
   const busyHead = local ? "Packing…" : "Saving to your Renest drive…";
   const head = el("div", "font-weight:600", busyHead);
+  const stepLine = el("div", "font-size:12px;font-weight:500;color:var(--descrip-text, #aaa);margin-top:2px", "");
   const stageLine = el("div", S.sub, "Waiting to start");
   const bar = el("div", "height:6px;border-radius:3px;background:var(--border-color, #333);overflow:hidden;margin:8px 0");
   const fill = el("div", "height:100%;width:0%;background:#2E8B6E;transition:width .4s");
@@ -1032,7 +1245,7 @@ function followJob(out, jobId, ctx = {}) {
   // Shown while the engine waits for the upload to be approved in the browser.
   const waiting = el("div", S.box);
   waiting.style.display = "none";
-  out.append(head, waiting, stageLine, bar, log, cancel);
+  out.append(head, stepLine, waiting, stageLine, bar, log, cancel);
   let shownCode = null;
 
   function showApproval(approval) {
@@ -1043,6 +1256,7 @@ function followJob(out, jobId, ctx = {}) {
 
   cancel.onclick = async () => {
     try { await serveFetch(`/jobs/${jobId}`, { method: "DELETE" }); } catch { /* already done */ }
+    if (typeof clearActiveJob === "function") clearActiveJob(jobId);
   };
 
   clearInterval(pollTimer);
@@ -1052,6 +1266,7 @@ function followJob(out, jobId, ctx = {}) {
     catch (e) { stageLine.textContent = `poll failed: ${e.message}`; return; }
     if (job.approval && job.state === "running") {
       head.textContent = "Waiting for approval";
+      stepLine.textContent = "";
       bar.style.display = "none";
       log.style.display = "none";
       stageLine.textContent = "";
@@ -1064,10 +1279,40 @@ function followJob(out, jobId, ctx = {}) {
       head.textContent = busyHead;
     }
     const p = job.progress || {};
-    // The stage in words, never its internal code ("stage P1" meant nothing to anyone).
-    stageLine.textContent = (job.state === "queued" ? "Waiting to start"
-      : PACK_STAGES[job.stage] || "Working…") +
-      (p.speed_mbps ? ` · ${p.speed_mbps.toFixed(0)} Mbps` : "");
+    const stageName = PACK_STAGES[job.stage] || "Working…";
+    const stageNum = job.stage === "P1" ? 1 : job.stage === "P2" ? 2 : job.stage === "P3" ? 3 : job.stage === "P4" ? 4 : null;
+    if (stageNum != null) {
+      stepLine.textContent = local ? `Step ${Math.min(stageNum, 2)}/2 · ${stageName}` : `Step ${stageNum}/4 · ${stageName}`;
+    } else {
+      stepLine.textContent = "";
+    }
+
+    if (local) {
+      if (job.stage === "P1") {
+        stageLine.textContent = `Scanning & hashing${p.bytes_total ? ` · ${fmtBytes(p.bytes_done)} / ${fmtBytes(p.bytes_total)}` : ""}${p.speed_mbps ? ` · ${p.speed_mbps.toFixed(0)} Mbps` : ""}`;
+      } else {
+        stageLine.textContent = "Writing manifest & saving locally…";
+      }
+    } else {
+      if (job.stage === "P1") {
+        stageLine.textContent = `Reading & hashing${p.bytes_total ? ` · ${fmtBytes(p.bytes_done)} / ${fmtBytes(p.bytes_total)}` : ""}${p.speed_mbps ? ` · ${p.speed_mbps.toFixed(0)} Mbps` : ""}`;
+      } else if (job.stage === "P2") {
+        stageLine.textContent = "Writing manifest…";
+      } else if (job.stage === "P3") {
+        const speed = p.speed_mbps != null ? `${p.speed_mbps.toFixed(1)} Mbps` : "";
+        const streams = p.parallel_streams ? `${p.parallel_streams} parallel streams` : "4 parallel streams";
+        const parts = ["Uploading"];
+        if (speed) parts.push(speed);
+        if (streams) parts.push(`(${streams})`);
+        if (p.bytes_total) parts.push(`· ${fmtBytes(p.bytes_done)} / ${fmtBytes(p.bytes_total)}`);
+        if (p.blobs_total) parts.push(`(${p.blobs_done || 0}/${p.blobs_total} files)`);
+        stageLine.textContent = parts.join(" ");
+      } else if (job.stage === "P4") {
+        stageLine.textContent = "Checking uploaded data on cloud storage…";
+      } else {
+        stageLine.textContent = job.state === "queued" ? "Waiting to start" : PACK_STAGES[job.stage] || "Working…";
+      }
+    }
     if (p.percent != null) fill.style.width = `${Math.round(p.percent)}%`;
     // The engine's log is machine-readable NDJSON. Printing it raw put lines like
     // {"type":"progress","bytes_total":797842085288} on screen (seen on a real run,
@@ -1079,6 +1324,18 @@ function followJob(out, jobId, ctx = {}) {
       cancel.remove();
       waiting.remove();
       bar.style.display = "";
+      stepLine.textContent = "";
+      if (job.state !== "succeeded" && typeof clearActiveJob === "function") {
+        clearActiveJob(jobId);
+      }
+      function addAnotherSaveBtn() {
+        const btn = el("button", S.sec + ";margin-top:12px", "Save another workflow");
+        btn.onclick = () => {
+          if (typeof clearActiveJob === "function") clearActiveJob(jobId);
+          render();
+        };
+        out.appendChild(btn);
+      }
       if (job.state === "succeeded" && local) {
         fill.style.width = "100%";
         head.textContent = "✓ Saved on this machine only";
@@ -1100,7 +1357,7 @@ function followJob(out, jobId, ctx = {}) {
         nextSteps.appendChild(el("div", "font-weight:600;font-size:12px", "Want to back up or move to another machine?"));
         nextSteps.appendChild(el("p", S.sub + ";font-size:11px;margin:0",
           "Back up to your Renest drive (1 free slot · 7 days) to free local disk space or restore across machines."));
-        const upBtn = el("button", S.sec + ";align-self:flex-start;margin-top:4px", "Save to my Renest drive");
+        const upBtn = el("button", S.pri + ";align-self:flex-start;margin-top:4px", "Save to my Renest drive");
         upBtn.onclick = () => {
           upBtn.disabled = true;
           upBtn.textContent = "Starting upload…";
@@ -1119,6 +1376,7 @@ function followJob(out, jobId, ctx = {}) {
         const href = safeHttpUrl(drive.console_url);
         if (href) out.insertBefore(linkOut(href, "Open it on your Renest drive"), log);
         log.remove();
+        addAnotherSaveBtn();
         toast("info", "Uploaded, still being checked", "It will show as verified in your drive.");
       } else if (job.state === "succeeded") {
         fill.style.width = "100%";
@@ -1158,23 +1416,39 @@ function followJob(out, jobId, ctx = {}) {
         // to this element, so removing it first threw and took the path (and the
         // toast) down with it. Caught by looking at the screenshot, not by a test.
         log.remove();
+        addAnotherSaveBtn();
         toast("success", "Saved to your Renest drive", "Files and dependencies checked and uploaded.");
       } else if ((job.error || {}).error_class === "NOT_SIGNED_IN") {
         clearInterval(pollTimer);
         drawSignIn(out, job.error.human, ctx);
       } else {
         const err = job.error || {};
+        const approvalNetwork = !local && job.state === "failed"
+          && err.stage === "approval" && err.error_class === "NETWORK_INTERRUPTED";
         const refused = job.state === "failed"
           && (DRIVE_REFUSALS.has(err.error_class) || err.error_class === DRIVE_REJECTED);
-        head.textContent = refused ? "Your Renest drive did not take this nest"
+        head.textContent = approvalNetwork ? "Couldn't reach your Renest drive"
+          : refused ? "Your Renest drive did not take this nest"
           : job.state === "failed" ? "✗ Packing failed" : `Stopped (${job.state})`;
-        stageLine.textContent = err.human || err.detail || (job.state === "cancelled"
+        stageLine.textContent = approvalNetwork
+          ? "The connection to your Renest drive failed before saving started. Nothing was uploaded. " +
+            "Try again; your workflow does not need another run."
+          : err.human || err.detail || (job.state === "cancelled"
           ? (local ? "Cancelled. Nothing from this run was saved."
             : "Cancelled. Nothing from this run was saved to your drive.")
           : "See the log below.");
         // The service's ways forward (see plans, make room), then the free way out.
         const extra = el("div", "");
         drawActions(extra, err.actions);
+        if (approvalNetwork && ctx.recipe) {
+          const retry = el("button", S.pri, "Try saving again");
+          retry.onclick = async () => {
+            retry.disabled = true;
+            const started = await startPack(out, ctx.recipe, ctx.name, "drive", ctx);
+            if (!started && retry.isConnected) retry.disabled = false;
+          };
+          extra.appendChild(retry);
+        }
         if (refused && !local && ctx.recipe) extra.appendChild(localInsteadBtn(out, ctx));
         if (extra.childNodes.length) out.insertBefore(extra, log);
         // An empty or half-filled bar under "did not take this nest" reads as work still
@@ -1186,7 +1460,8 @@ function followJob(out, jobId, ctx = {}) {
         // and its log ends on "waiting for approval", so it goes too.
         if (job.state === "cancelled") log.remove();
         else if (refused) log.remove();
-        if (job.state === "failed") toast("error", refused ? "Not saved to your drive" : "Packing failed",
+        if (job.state === "failed") toast("error", approvalNetwork ? "Couldn't reach your Renest drive"
+          : refused ? "Not saved to your drive" : "Packing failed",
           stageLine.textContent);
       }
     }
@@ -1599,25 +1874,35 @@ app.registerExtension({
     }
     // Leaving the page ends a take-back too; keepalive lets the close go out as it unloads.
     window.addEventListener("pagehide", () => endTakeback(true));
+    api.addEventListener("execution_start", () => {
+      runStateKnown = true;
+      runInProgress = true;
+      lastRunFlag = false;
+      if (panelEl && activeTab === "save") render();
+    });
     api.addEventListener("execution_error", (ev) => {
+      runStateKnown = true;
       const d = (ev && ev.detail) || {};
       const msg = d.exception_message || d.node_type || "Workflow execution failed in ComfyUI.";
       lastRunError = String(msg);
-      if (autoPreviewAfterRun) {
-        autoPreviewAfterRun = false;
-        if (panelEl && activeTab === "save") render();
-      }
+      runInProgress = false;
+      lastRunFlag = false;
+      autoPreviewAfterRun = false;
+      if (panelEl && activeTab === "save") render();
     });
     api.addEventListener("execution_interrupted", () => {
+      runStateKnown = true;
       lastRunError = "Workflow execution was interrupted.";
-      if (autoPreviewAfterRun) {
-        autoPreviewAfterRun = false;
-        if (panelEl && activeTab === "save") render();
-      }
+      runInProgress = false;
+      lastRunFlag = false;
+      autoPreviewAfterRun = false;
+      if (panelEl && activeTab === "save") render();
     });
     // The moment a run succeeds is the moment worth saving — this tool only ever
     // reproduces runs that already worked, so that is exactly when to offer it.
     api.addEventListener("execution_success", async () => {
+      runStateKnown = true;
+      runInProgress = false;
       lastRunFlag = true;
       try {
         lastGoodGraph = graphKey((await app.graphToPrompt()).output);
